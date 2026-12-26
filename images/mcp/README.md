@@ -47,12 +47,29 @@ On startup the server does the following:
 | `update_block` | `upsert block --id\|--uuid` |
 | `upsert_page` | `upsert page` |
 | `upsert_task` | `upsert task` |
-| `upload_asset` | `upsert asset --path` (bytes from base64 or an existing path) |
+| `begin_asset_upload` | opens a one-time `PUT /asset-upload/<token>` slot for big files |
+| `upload_asset` | `upsert asset --path` (bytes from an upload slot, a url, base64 or an existing path) |
 | `remove` | `remove block\|page\|tag\|property` |
 | `logseq_cli` | any other command |
 | `logseq_help` | `<command> --help` + `example <command>` |
 
 The resource `logseq://skill/logseq-cli` serves the output of `logseq skill show`.
+
+## Uploading large assets (audio, PDF)
+
+`upload_asset` accepts `content_base64`, but a caller that is a language model
+pays for those bytes in its context. For big files use the upload slot instead:
+
+1. `begin_asset_upload { filename: "episode.mp3" }` → `upload_token`, `upload_url`, a ready `curl` line.
+2. From the machine that holds the file: `curl -sS -X PUT --data-binary @episode.mp3 <upload_url>`.
+   The bytes go straight to the server; it answers `{ ok, bytes, sha256 }`.
+3. `upload_asset { graph, filename, upload_token, target_page }` → `upsert asset --path` into the graph,
+   and the temporary file is deleted.
+
+The slot is single-use, expires after 15 minutes and is capped by
+`MCP_MAX_UPLOAD_MB`; the token in the path is the only credential, so the route
+is `/asset-upload/<token>` on the same port as `/mcp` without `MCP_TOKEN`.
+`upload_asset` also takes `url`: the server downloads the file itself.
 
 ## Configuration
 
@@ -64,6 +81,8 @@ The resource `logseq://skill/logseq-cli` serves the output of `logseq skill show
 | `LOGSEQ_E2EE_PASSWORD` | for E2EE graphs | You can see it in the Logseq app under Settings → Encryption → Reset password → Current password. |
 | `LOGSEQ_GRAPHS` | no | Comma-separated graphs to open on startup. |
 | `MCP_TOKEN` | no | When set, `/mcp` requires `Authorization: Bearer <token>`. |
+| `MCP_PUBLIC_URL` | no | Base URL printed in the upload command returned by `begin_asset_upload`, e.g. `http://10.99.178.97:8080` (default: the path only). |
+| `MCP_MAX_UPLOAD_MB` | no | Maximum size of one asset upload in MB. Defaults to `256`. |
 | `MCP_PORT` | no | Defaults to `8080`. |
 | `SYNC_CHECK_INTERVAL_SECONDS` | no | Defaults to `60`. |
 | `WORKER_LOG_LEVEL` | no | db-worker-node log lines forwarded to stdout: `off`, `warn` (default) or `all`. |

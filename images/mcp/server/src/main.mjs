@@ -5,6 +5,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { GraphManager } from "./graphs.mjs";
 import { log, WorkerLogForwarder } from "./logging.mjs";
 import { registerTools, SERVER_INSTRUCTIONS } from "./tools.mjs";
+import { UploadStore } from "./uploads.mjs";
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
@@ -49,6 +50,8 @@ function loadConfig() {
       .filter(Boolean),
     syncCheckIntervalMs: Number(env("SYNC_CHECK_INTERVAL_SECONDS") ?? 60) * 1000,
     workerLogLevel: env("WORKER_LOG_LEVEL") ?? "warn",
+    publicUrl: env("MCP_PUBLIC_URL"),
+    uploadMaxMb: Number(env("MCP_MAX_UPLOAD_MB") ?? 256),
   };
 }
 
@@ -80,7 +83,7 @@ function authorized(req, token) {
   return req.headers.authorization === `Bearer ${token}`;
 }
 
-async function handleMcp(req, res, manager) {
+async function handleMcp(req, res, manager, extras) {
   if (req.method !== "POST") {
     // Stateless server: no standalone SSE stream and no sessions to delete.
     sendJson(res, 405, {
@@ -107,7 +110,7 @@ async function handleMcp(req, res, manager) {
     { name: "logseq-selfhost", version: "1.0.0" },
     { instructions: SERVER_INSTRUCTIONS },
   );
-  registerTools(server, manager);
+  registerTools(server, manager, extras);
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
@@ -118,6 +121,33 @@ async function handleMcp(req, res, manager) {
   });
   await server.connect(transport);
   await transport.handleRequest(req, res, body);
+}
+
+/**
+ * PUT /asset-upload/<token> — the one-time drop zone created by
+ * `begin_asset_upload`. The token in the path is the capability (random 48 hex,
+ * single use, short TTL), so this route does not ask for MCP_TOKEN: the caller
+ * is a plain `curl --data-binary @file`, not an MCP client.
+ */
+async function handleAssetUpload(req, res, uploads) {
+  const match = new URL(req.url, "http://localhost").pathname.match(/^\/asset-upload\/([a-f0-9]{48})$/);
+  if (!match) {
+    sendJson(res, 404, { error: "not found" });
+    return;
+  }
+  if (req.method !== "PUT" && req.method !== "POST") {
+    sendJson(res, 405, { error: "method not allowed" });
+    return;
+  }
+  try {
+    const result = await uploads.receive(match[1], req);
+    sendJson(res, 200, { ok: true, upload_token: match[1], ...result });
+  } catch (error) {
+    const status = error?.status ?? 500;
+    log("asset-upload-error", { status, message: String(error?.message ?? error) });
+    if (status === 413) req.resume();
+    sendJson(res, status, { error: String(error?.message ?? error) });
+  }
 }
 
 async function main() {
@@ -134,6 +164,8 @@ async function main() {
   forwarder.start();
   const manager = new GraphManager(config);
   await manager.init();
+  const uploads = new UploadStore({ maxBytes: Math.max(1, config.uploadMaxMb) * 1024 * 1024 });
+  const extras = { uploads, publicUrl: config.publicUrl };
 
   const httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
@@ -148,7 +180,11 @@ async function main() {
           sendJson(res, 401, { error: "unauthorized" });
           return;
         }
-        await handleMcp(req, res, manager);
+        await handleMcp(req, res, manager, extras);
+        return;
+      }
+      if (url.pathname.startsWith("/asset-upload/")) {
+        await handleAssetUpload(req, res, uploads);
         return;
       }
       sendJson(res, 404, { error: "not found" });
@@ -163,6 +199,7 @@ async function main() {
   });
 
   const shutdown = async () => {
+    uploads.close();
     httpServer.close();
     await manager.shutdown();
     process.exit(0);
