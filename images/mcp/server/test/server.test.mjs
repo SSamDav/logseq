@@ -176,6 +176,61 @@ test("open_graph reports CLI errors", async () => {
   });
 });
 
+test("upload_asset decodes base64 into a temp file, hands it to upsert asset and cleans up", async () => {
+  await withClient(async (client) => {
+    const fileBytes = Buffer.from("%PDF-1.4 fake pdf bytes");
+    const result = await call(client, "upload_asset", {
+      graph: "notes",
+      filename: "paper.pdf",
+      content_base64: `data:application/pdf;base64,${fileBytes.toString("base64")}`,
+      target_page: "Home",
+      title: "The paper",
+    });
+    assert.equal(result.isError, false);
+    const argv = result.data.argv;
+    assert.equal(argv[0], "upsert");
+    assert.equal(argv[1], "asset");
+    const pathArg = argv.find((a) => a.startsWith("--path=")).slice("--path=".length);
+    assert.match(pathArg, /paper\.pdf$/);
+    assert.ok(argv.includes("--content=The paper"));
+    assert.ok(argv.includes("--target-page=Home"));
+    const sent = readState().assets.at(-1);
+    assert.equal(sent.bytes, fileBytes.length);
+    assert.equal(sent.content, "The paper");
+    assert.equal(fs.existsSync(pathArg), false, "temp file should be removed after the CLI call");
+  });
+});
+
+test("upload_asset reads source_path and rejects a missing file", async () => {
+  const source = path.join(home, "podcast.mp3");
+  fs.writeFileSync(source, Buffer.alloc(1024, 7));
+  await withClient(async (client) => {
+    const result = await call(client, "upload_asset", {
+      graph: "notes",
+      filename: "podcast.mp3",
+      source_path: source,
+      target_id: 42,
+    });
+    assert.equal(result.isError, false);
+    const argv = result.data.argv;
+    assert.ok(argv.includes(`--path=${source}`));
+    assert.ok(argv.includes("--content=podcast.mp3"));
+    assert.ok(argv.includes("--target-id=42"));
+    assert.equal(readState().assets.at(-1).bytes, 1024);
+
+    const missing = await call(client, "upload_asset", {
+      graph: "notes",
+      filename: "podcast.mp3",
+      source_path: path.join(home, "nope.mp3"),
+    });
+    assert.equal(missing.isError, true);
+    assert.equal(missing.data.error.code, "invalid-arguments");
+
+    const noBytes = await call(client, "upload_asset", { graph: "notes", filename: "x.mp3" });
+    assert.equal(noBytes.isError, true);
+  });
+});
+
 test("logseq_cli blocks server-managed commands", async () => {
   await withClient(async (client) => {
     const result = await call(client, "logseq_cli", { args: ["logout"] });

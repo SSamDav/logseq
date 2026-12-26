@@ -74,6 +74,14 @@ switch (positional[0] === "login" ? "login" : command) {
   case "server stop":
     ok({});
     break;
+  case "upsert asset": {
+    const file = option("path");
+    const bytes = file && fs.existsSync(file) ? fs.readFileSync(file) : null;
+    state.assets = state.assets ?? [];
+    state.assets.push({ path: file, bytes: bytes ? bytes.length : null, content: option("content") });
+    ok({ argv, asset: { bytes: bytes ? bytes.length : null, content: option("content") } });
+    break;
+  }
   default:
     ok({ argv });
 }

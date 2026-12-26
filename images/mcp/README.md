@@ -47,6 +47,7 @@ On startup the server does the following:
 | `update_block` | `upsert block --id\|--uuid` |
 | `upsert_page` | `upsert page` |
 | `upsert_task` | `upsert task` |
+| `upload_asset` | `upsert asset --path` (bytes from base64 or an existing path) |
 | `remove` | `remove block\|page\|tag\|property` |
 | `logseq_cli` | any other command |
 | `logseq_help` | `<command> --help` + `example <command>` |

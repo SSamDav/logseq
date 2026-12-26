@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { z } from "zod";
 import { CliError, ednStringVector, runLogseqJson, runLogseqText } from "./cli.mjs";
 import { errorFields } from "./graphs.mjs";
@@ -391,6 +394,67 @@ export function registerTools(server, manager) {
   );
 
   tool(
+    "upload_asset",
+    {
+      title: "Upload asset (audio, PDF, image)",
+      description:
+        "Add a file to the graph as an asset (audio, PDF, image: any file with an extension) and place it on a " +
+        "page. Pass the bytes as `content_base64` (small files only: the payload counts against the caller's " +
+        "context) or as `source_path`, a file that already exists on this server's filesystem. The bytes are " +
+        "written to a temporary file, handed to `upsert asset --path` (which copies them into the graph's " +
+        "assets folder and stores type/size/checksum), and the temporary file is removed. WARNING: with no " +
+        "target_page/target_uuid/target_id the asset goes to TODAY'S JOURNAL. Verify the result with `show`.",
+      inputSchema: {
+        graph: graphParam,
+        filename: z
+          .string()
+          .min(1)
+          .describe("Plain file name with extension, e.g. 'podcast.mp3' or 'paper.pdf'; also the default title"),
+        content_base64: z
+          .string()
+          .optional()
+          .describe("File bytes as base64 (a leading data: URL prefix is ignored)"),
+        source_path: z
+          .string()
+          .optional()
+          .describe("Path to an existing file on the MCP server filesystem (same host as the CLI)"),
+        ...targetParams,
+        title: z.string().optional().describe("Asset title (CLI --content). Default: filename"),
+      },
+      annotations: WRITE,
+    },
+    async (input) => {
+      const source = exactlyOne(input, ["content_base64", "source_path"]);
+      if (/[\\/]/.test(input.filename) || input.filename === "." || input.filename === "..") {
+        throw invalid("filename must be a plain file name, without directories");
+      }
+      let dir;
+      let filePath;
+      if (source === "content_base64") {
+        const payload = String(input.content_base64).replace(/^data:[^,]*,/, "");
+        const buffer = Buffer.from(payload, "base64");
+        if (!buffer.length) throw invalid("content_base64 is empty or not valid base64");
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), "logseq-asset-"));
+        filePath = path.join(dir, input.filename);
+        fs.writeFileSync(filePath, buffer);
+      } else {
+        filePath = input.source_path;
+        if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+          throw invalid(`source_path not found: ${filePath}`);
+        }
+      }
+      try {
+        const args = ["upsert", "asset", opt("--path", filePath)];
+        pushOpt(args, "--content", input.title ?? input.filename);
+        pushTarget(args, input);
+        return await graphCommand(input.graph, args, { timeoutMs: 300_000 });
+      } finally {
+        if (dir) fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  tool(
     "remove",
     {
       title: "Remove entity",
@@ -481,5 +545,6 @@ export const SERVER_INSTRUCTIONS = [
   "being associated (create them with logseq_cli ['upsert','tag','--name','X']). Read the",
   "logseq://skill/logseq-cli resource for detailed CLI semantics. Writes without an explicit target go to",
   "today's journal: to write into a page always pass target_page (the page name), and verify the",
-  "destination afterwards with show.",
+  "destination afterwards with show. To attach a file (audio, PDF, image) to a page use upload_asset ",
+  "with content_base64 for small files.",
 ].join(" ");
