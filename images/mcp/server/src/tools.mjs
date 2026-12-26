@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { z } from "zod";
 import { CliError, ednStringVector, runLogseqJson, runLogseqText } from "./cli.mjs";
 import { errorFields } from "./graphs.mjs";
@@ -93,7 +96,9 @@ function exactlyOne(input, keys) {
   return present[0];
 }
 
-export function registerTools(server, manager) {
+export function registerTools(server, manager, options = {}) {
+  const { uploads, publicUrl, requestBaseUrl } = options;
+  const uploadBase = requestBaseUrl || publicUrl;
   const tool = (name, config, handler) => {
     // Strict: unknown parameters (e.g. `page` instead of `target_page`) are rejected instead of being
     // silently dropped, which would make a write fall back to its default target.
@@ -391,6 +396,145 @@ export function registerTools(server, manager) {
   );
 
   tool(
+    "begin_asset_upload",
+    {
+      title: "Begin asset upload (large files)",
+      description:
+        "Open a one-time upload slot for a big file (audio, PDF, video) so its bytes never pass through the " +
+        "caller's context. Returns `upload_url` and `upload_token`. Then PUT the raw bytes to `upload_url` " +
+        "(a plain `curl --data-binary @file -X PUT ...` from the machine that holds the file), and finish with " +
+        "`upload_asset` using `upload_token` (plus graph, filename, target_page). The slot is single-use and " +
+        "expires; the url needs the MCP server to be reachable from where curl runs.",
+      inputSchema: {
+        filename: z.string().min(1).describe("Plain file name with extension, e.g. 'podcast.mp3'"),
+      },
+      annotations: WRITE,
+    },
+    async (input) => {
+      if (!uploads) throw invalid("upload slots are not available on this server");
+      if (/[\\/]/.test(input.filename) || input.filename === "." || input.filename === "..") {
+        throw invalid("filename must be a plain file name, without directories");
+      }
+      const slot = uploads.create(input.filename);
+      const pathPart = `/asset-upload/${slot.token}`;
+      const uploadUrl = uploadBase ? new URL(pathPart, uploadBase).href : pathPart;
+      return {
+        upload_token: slot.token,
+        upload_url: uploadUrl,
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        expires_in_seconds: slot.expiresInSeconds,
+        curl: `curl -sS -X PUT --data-binary @${input.filename} -H 'content-type: application/octet-stream' '${uploadUrl}'`,
+        next: "after the PUT succeeds, call upload_asset with upload_token, graph, filename and target_page",
+        ...(uploadBase
+          ? {}
+          : { note: "no base URL available (stdio transport): prefix upload_url with the MCP server base URL" }),
+      };
+    },
+  );
+
+  tool(
+    "upload_asset",
+    {
+      title: "Upload asset (audio, PDF, image)",
+      description:
+        "Add a file to the graph as an asset (audio, PDF, image: any file with an extension) and place it on a " +
+        "page. Pass the bytes exactly one way: `upload_token` (large files: from begin_asset_upload after a " +
+        "curl PUT, no bytes in context), `url` (HTTP(S) download by the server), `content_base64` (small files " +
+        "only: the payload counts against the caller's context) or `source_path` (a file that already exists " +
+        "on this server's filesystem). The bytes are written to a temporary file, handed to " +
+        "`upsert asset --path` (which copies them into the graph's assets folder and stores type/size/checksum), " +
+        "and the temporary file is removed. WARNING: with no target_page/target_uuid/target_id the asset goes to " +
+        "TODAY'S JOURNAL. Verify the result with `show`.",
+      inputSchema: {
+        graph: graphParam,
+        filename: z
+          .string()
+          .min(1)
+          .describe("Plain file name with extension, e.g. 'podcast.mp3' or 'paper.pdf'; also the default title"),
+        upload_token: z
+          .string()
+          .optional()
+          .describe("Slot from begin_asset_upload that already received the bytes (large files)"),
+        url: z
+          .string()
+          .optional()
+          .describe("HTTP(S) URL the server downloads the file from"),
+        content_base64: z
+          .string()
+          .optional()
+          .describe("File bytes as base64 (small files only; a leading data: URL prefix is ignored)"),
+        source_path: z
+          .string()
+          .optional()
+          .describe("Path to an existing file on the MCP server filesystem (same host as the CLI)"),
+        ...targetParams,
+        title: z.string().optional().describe("Asset title (CLI --content). Default: filename"),
+      },
+      annotations: WRITE,
+    },
+    async (input) => {
+      const source = exactlyOne(input, ["upload_token", "url", "content_base64", "source_path"]);
+      if (/[\\/]/.test(input.filename) || input.filename === "." || input.filename === "..") {
+        throw invalid("filename must be a plain file name, without directories");
+      }
+      let dir;
+      let filePath;
+      let slotToken;
+      if (source === "upload_token") {
+        if (!uploads) throw invalid("upload slots are not available on this server");
+        let taken;
+        try {
+          taken = uploads.take(input.upload_token);
+        } catch (error) {
+          throw invalid(error.message);
+        }
+        slotToken = input.upload_token;
+        filePath = taken.filePath;
+        if (path.basename(filePath) !== input.filename) {
+          const renamed = path.join(path.dirname(filePath), input.filename);
+          fs.renameSync(filePath, renamed);
+          filePath = renamed;
+        }
+      } else if (source === "url") {
+        let response;
+        try {
+          response = await fetch(input.url, { signal: AbortSignal.timeout(300_000) });
+        } catch (error) {
+          throw invalid(`could not fetch url: ${error?.message ?? error}`);
+        }
+        if (!response.ok) throw invalid(`could not fetch url: HTTP ${response.status}`);
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (!buffer.length) throw invalid("downloaded file is empty");
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), "logseq-asset-"));
+        filePath = path.join(dir, input.filename);
+        fs.writeFileSync(filePath, buffer);
+      } else if (source === "content_base64") {
+        const payload = String(input.content_base64).replace(/^data:[^,]*,/, "");
+        const buffer = Buffer.from(payload, "base64");
+        if (!buffer.length) throw invalid("content_base64 is empty or not valid base64");
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), "logseq-asset-"));
+        filePath = path.join(dir, input.filename);
+        fs.writeFileSync(filePath, buffer);
+      } else {
+        filePath = input.source_path;
+        if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+          throw invalid(`source_path not found: ${filePath}`);
+        }
+      }
+      try {
+        const args = ["upsert", "asset", opt("--path", filePath)];
+        pushOpt(args, "--content", input.title ?? input.filename);
+        pushTarget(args, input);
+        return await graphCommand(input.graph, args, { timeoutMs: 300_000 });
+      } finally {
+        if (dir) fs.rmSync(dir, { recursive: true, force: true });
+        if (slotToken) uploads.discard(slotToken);
+      }
+    },
+  );
+
+  tool(
     "remove",
     {
       title: "Remove entity",
@@ -481,5 +625,7 @@ export const SERVER_INSTRUCTIONS = [
   "being associated (create them with logseq_cli ['upsert','tag','--name','X']). Read the",
   "logseq://skill/logseq-cli resource for detailed CLI semantics. Writes without an explicit target go to",
   "today's journal: to write into a page always pass target_page (the page name), and verify the",
-  "destination afterwards with show.",
+  "destination afterwards with show. To attach a file (audio, PDF, image) to a page use upload_asset; for ",
+  "files larger than a few hundred KB use begin_asset_upload and PUT the bytes with curl (upload_token), or ",
+  "pass a url, instead of content_base64 (which counts against the caller's context).",
 ].join(" ");

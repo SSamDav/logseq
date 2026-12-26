@@ -30,6 +30,9 @@ services:
       LOGSEQ_E2EE_PASSWORD: change-me
       LOGSEQ_GRAPHS: ""
       MCP_TOKEN: ""
+      # Optional: only a fallback (stdio). Over HTTP the upload link uses the
+      # origin the MCP request came in on, X-Forwarded-Proto/Host aware.
+      MCP_PUBLIC_URL: ""
       WORKER_LOG_LEVEL: warn
     volumes:
       - type: bind
@@ -52,6 +55,9 @@ services:
         - container: LOGSEQ_GRAPHS
           description:
             en_us: Optional comma-separated graphs to open on startup
+        - container: MCP_PUBLIC_URL
+          description:
+            en_us: Fallback base URL for the upload link (stdio only); over HTTP it follows the request origin
         - container: MCP_TOKEN
           description:
             en_us: Optional bearer token for /mcp (leave empty on Tailscale)

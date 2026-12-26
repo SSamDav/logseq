@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,9 +34,13 @@ async function waitForServer() {
   throw new Error("server did not start");
 }
 
-async function withClient(fn) {
+async function withClient(fn, headers = {}) {
   const client = new Client({ name: "test", version: "1.0.0" });
-  await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`)));
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: Object.keys(headers).length ? { headers } : undefined,
+    }),
+  );
   try {
     return await fn(client);
   } finally {
@@ -174,6 +180,170 @@ test("open_graph reports CLI errors", async () => {
     assert.equal(result.isError, true);
     assert.equal(result.data.error.code, "remote-graph-not-found");
   });
+});
+
+test("upload_asset decodes base64 into a temp file, hands it to upsert asset and cleans up", async () => {
+  await withClient(async (client) => {
+    const fileBytes = Buffer.from("%PDF-1.4 fake pdf bytes");
+    const result = await call(client, "upload_asset", {
+      graph: "notes",
+      filename: "paper.pdf",
+      content_base64: `data:application/pdf;base64,${fileBytes.toString("base64")}`,
+      target_page: "Home",
+      title: "The paper",
+    });
+    assert.equal(result.isError, false);
+    const argv = result.data.argv;
+    assert.equal(argv[0], "upsert");
+    assert.equal(argv[1], "asset");
+    const pathArg = argv.find((a) => a.startsWith("--path=")).slice("--path=".length);
+    assert.match(pathArg, /paper\.pdf$/);
+    assert.ok(argv.includes("--content=The paper"));
+    assert.ok(argv.includes("--target-page=Home"));
+    const sent = readState().assets.at(-1);
+    assert.equal(sent.bytes, fileBytes.length);
+    assert.equal(sent.content, "The paper");
+    assert.equal(fs.existsSync(pathArg), false, "temp file should be removed after the CLI call");
+  });
+});
+
+test("upload_asset reads source_path and rejects a missing file", async () => {
+  const source = path.join(home, "podcast.mp3");
+  fs.writeFileSync(source, Buffer.alloc(1024, 7));
+  await withClient(async (client) => {
+    const result = await call(client, "upload_asset", {
+      graph: "notes",
+      filename: "podcast.mp3",
+      source_path: source,
+      target_id: 42,
+    });
+    assert.equal(result.isError, false);
+    const argv = result.data.argv;
+    assert.ok(argv.includes(`--path=${source}`));
+    assert.ok(argv.includes("--content=podcast.mp3"));
+    assert.ok(argv.includes("--target-id=42"));
+    assert.equal(readState().assets.at(-1).bytes, 1024);
+
+    const missing = await call(client, "upload_asset", {
+      graph: "notes",
+      filename: "podcast.mp3",
+      source_path: path.join(home, "nope.mp3"),
+    });
+    assert.equal(missing.isError, true);
+    assert.equal(missing.data.error.code, "invalid-arguments");
+
+    const noBytes = await call(client, "upload_asset", { graph: "notes", filename: "x.mp3" });
+    assert.equal(noBytes.isError, true);
+  });
+});
+
+test("upload_url mirrors the address the MCP call came in on (proxy headers win over MCP_PUBLIC_URL)", async () => {
+  await withClient(
+    async (client) => {
+      const begin = await call(client, "begin_asset_upload", { filename: "episode.mp3" });
+      assert.equal(
+        begin.data.upload_url,
+        `https://logseq.example.org/asset-upload/${begin.data.upload_token}`,
+      );
+      assert.match(begin.data.curl, /'https:\/\/logseq\.example\.org\/asset-upload\//);
+    },
+    { "x-forwarded-proto": "https", "x-forwarded-host": "logseq.example.org" },
+  );
+});
+
+test("begin_asset_upload + curl PUT + upload_asset(upload_token) moves large bytes without base64", async () => {
+  await withClient(async (client) => {
+    const begin = await call(client, "begin_asset_upload", { filename: "episode.mp3" });
+    assert.equal(begin.isError, false);
+    assert.match(begin.data.upload_token, /^[a-f0-9]{48}$/);
+    assert.equal(begin.data.upload_url, `${baseUrl}/asset-upload/${begin.data.upload_token}`);
+    assert.match(begin.data.curl, /curl -sS -X PUT --data-binary @episode\.mp3/);
+
+    const bytes = Buffer.alloc(300_000, 9);
+    const put = await fetch(`${baseUrl}/asset-upload/${begin.data.upload_token}`, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body: bytes,
+    });
+    assert.equal(put.status, 200);
+    const putBody = await put.json();
+    assert.equal(putBody.bytes, bytes.length);
+    assert.equal(putBody.sha256, createHash("sha256").update(bytes).digest("hex"));
+
+    const result = await call(client, "upload_asset", {
+      graph: "notes",
+      filename: "episode.mp3",
+      upload_token: begin.data.upload_token,
+      target_page: "Podcasts",
+    });
+    assert.equal(result.isError, false);
+    const argv = result.data.argv;
+    const pathArg = argv.find((a) => a.startsWith("--path=")).slice("--path=".length);
+    assert.match(pathArg, /episode\.mp3$/);
+    assert.ok(argv.includes("--content=episode.mp3"));
+    assert.ok(argv.includes("--target-page=Podcasts"));
+    const sent = readState().assets.at(-1);
+    assert.equal(sent.bytes, bytes.length);
+    assert.equal(fs.existsSync(pathArg), false, "uploaded temp file should be removed after the CLI call");
+
+    // single use: the slot is gone after upload_asset consumed it
+    const reuse = await fetch(`${baseUrl}/asset-upload/${begin.data.upload_token}`, { method: "PUT", body: bytes });
+    assert.equal(reuse.status, 404);
+    const again = await call(client, "upload_asset", {
+      graph: "notes",
+      filename: "episode.mp3",
+      upload_token: begin.data.upload_token,
+    });
+    assert.equal(again.isError, true);
+    assert.equal(again.data.error.code, "invalid-arguments");
+
+    // unknown token on the endpoint
+    const unknown = await fetch(`${baseUrl}/asset-upload/${"0".repeat(48)}`, { method: "PUT", body: bytes });
+    assert.equal(unknown.status, 404);
+    // wrong method
+    const wrongMethod = await fetch(`${baseUrl}/asset-upload/${"0".repeat(48)}`, { method: "GET" });
+    assert.equal(wrongMethod.status, 405);
+  });
+});
+
+test("upload_asset downloads a url and rejects a failing one", async () => {
+  const payload = Buffer.from("fake audio bytes from a url");
+  const source = createServer((req, res) => {
+    if (req.url !== "/episode.mp3") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "audio/mpeg" });
+    res.end(payload);
+  });
+  await new Promise((resolve) => source.listen(0, "127.0.0.1", resolve));
+  const { port: sourcePort } = source.address();
+  try {
+    await withClient(async (client) => {
+      const result = await call(client, "upload_asset", {
+        graph: "notes",
+        filename: "from-url.mp3",
+        url: `http://127.0.0.1:${sourcePort}/episode.mp3`,
+        target_page: "Podcasts",
+      });
+      assert.equal(result.isError, false);
+      const pathArg = result.data.argv.find((a) => a.startsWith("--path=")).slice("--path=".length);
+      assert.match(pathArg, /from-url\.mp3$/);
+      assert.equal(readState().assets.at(-1).bytes, payload.length);
+      assert.equal(fs.existsSync(pathArg), false);
+
+      const bad = await call(client, "upload_asset", {
+        graph: "notes",
+        filename: "x.mp3",
+        url: `http://127.0.0.1:${sourcePort}/missing`,
+      });
+      assert.equal(bad.isError, true);
+      assert.equal(bad.data.error.code, "invalid-arguments");
+    });
+  } finally {
+    await new Promise((resolve) => source.close(resolve));
+  }
 });
 
 test("logseq_cli blocks server-managed commands", async () => {
