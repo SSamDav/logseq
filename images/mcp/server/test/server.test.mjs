@@ -34,9 +34,13 @@ async function waitForServer() {
   throw new Error("server did not start");
 }
 
-async function withClient(fn) {
+async function withClient(fn, headers = {}) {
   const client = new Client({ name: "test", version: "1.0.0" });
-  await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`)));
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: Object.keys(headers).length ? { headers } : undefined,
+    }),
+  );
   try {
     return await fn(client);
   } finally {
@@ -233,12 +237,26 @@ test("upload_asset reads source_path and rejects a missing file", async () => {
   });
 });
 
+test("upload_url mirrors the address the MCP call came in on (proxy headers win over MCP_PUBLIC_URL)", async () => {
+  await withClient(
+    async (client) => {
+      const begin = await call(client, "begin_asset_upload", { filename: "episode.mp3" });
+      assert.equal(
+        begin.data.upload_url,
+        `https://logseq.example.org/asset-upload/${begin.data.upload_token}`,
+      );
+      assert.match(begin.data.curl, /'https:\/\/logseq\.example\.org\/asset-upload\//);
+    },
+    { "x-forwarded-proto": "https", "x-forwarded-host": "logseq.example.org" },
+  );
+});
+
 test("begin_asset_upload + curl PUT + upload_asset(upload_token) moves large bytes without base64", async () => {
   await withClient(async (client) => {
     const begin = await call(client, "begin_asset_upload", { filename: "episode.mp3" });
     assert.equal(begin.isError, false);
     assert.match(begin.data.upload_token, /^[a-f0-9]{48}$/);
-    assert.equal(begin.data.upload_url, `/asset-upload/${begin.data.upload_token}`);
+    assert.equal(begin.data.upload_url, `${baseUrl}/asset-upload/${begin.data.upload_token}`);
     assert.match(begin.data.curl, /curl -sS -X PUT --data-binary @episode\.mp3/);
 
     const bytes = Buffer.alloc(300_000, 9);

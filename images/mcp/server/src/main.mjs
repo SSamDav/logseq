@@ -78,12 +78,33 @@ function readBody(req) {
   });
 }
 
+/**
+ * Origin the MCP request actually arrived on, honouring a reverse proxy. The
+ * upload URL is built from it so that the link handed to `curl` uses the same
+ * address the caller already uses to reach this server — no mismatch between a
+ * local and a public address (MCP_PUBLIC_URL is only the fallback for stdio).
+ */
+function requestOrigin(req) {
+  const first = (value) =>
+    typeof value === "string" ? value.split(",")[0].trim() : undefined;
+  const proto =
+    first(req.headers["x-forwarded-proto"]) ?? (req.socket.encrypted ? "https" : "http");
+  const host = first(req.headers["x-forwarded-host"]) ?? req.headers.host;
+  if (!host) return undefined;
+  try {
+    return new URL(`${proto}://${host}`).origin;
+  } catch {
+    return undefined;
+  }
+}
+
 function authorized(req, token) {
   if (!token) return true;
   return req.headers.authorization === `Bearer ${token}`;
 }
 
 async function handleMcp(req, res, manager, extras) {
+  const requestBaseUrl = requestOrigin(req);
   if (req.method !== "POST") {
     // Stateless server: no standalone SSE stream and no sessions to delete.
     sendJson(res, 405, {
@@ -110,7 +131,7 @@ async function handleMcp(req, res, manager, extras) {
     { name: "logseq-selfhost", version: "1.0.0" },
     { instructions: SERVER_INSTRUCTIONS },
   );
-  registerTools(server, manager, extras);
+  registerTools(server, manager, { ...extras, requestBaseUrl });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

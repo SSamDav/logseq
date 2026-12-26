@@ -97,7 +97,8 @@ function exactlyOne(input, keys) {
 }
 
 export function registerTools(server, manager, options = {}) {
-  const { uploads, publicUrl } = options;
+  const { uploads, publicUrl, requestBaseUrl } = options;
+  const uploadBase = requestBaseUrl || publicUrl;
   const tool = (name, config, handler) => {
     // Strict: unknown parameters (e.g. `page` instead of `target_page`) are rejected instead of being
     // silently dropped, which would make a write fall back to its default target.
@@ -416,7 +417,7 @@ export function registerTools(server, manager, options = {}) {
       }
       const slot = uploads.create(input.filename);
       const pathPart = `/asset-upload/${slot.token}`;
-      const uploadUrl = publicUrl ? new URL(pathPart, publicUrl).href : pathPart;
+      const uploadUrl = uploadBase ? new URL(pathPart, uploadBase).href : pathPart;
       return {
         upload_token: slot.token,
         upload_url: uploadUrl,
@@ -425,7 +426,9 @@ export function registerTools(server, manager, options = {}) {
         expires_in_seconds: slot.expiresInSeconds,
         curl: `curl -sS -X PUT --data-binary @${input.filename} -H 'content-type: application/octet-stream' '${uploadUrl}'`,
         next: "after the PUT succeeds, call upload_asset with upload_token, graph, filename and target_page",
-        ...(publicUrl ? {} : { note: "MCP_PUBLIC_URL is not set: prefix upload_url with the MCP server base URL" }),
+        ...(uploadBase
+          ? {}
+          : { note: "no base URL available (stdio transport): prefix upload_url with the MCP server base URL" }),
       };
     },
   );

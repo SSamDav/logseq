@@ -81,7 +81,7 @@ is `/asset-upload/<token>` on the same port as `/mcp` without `MCP_TOKEN`.
 | `LOGSEQ_E2EE_PASSWORD` | for E2EE graphs | You can see it in the Logseq app under Settings → Encryption → Reset password → Current password. |
 | `LOGSEQ_GRAPHS` | no | Comma-separated graphs to open on startup. |
 | `MCP_TOKEN` | no | When set, `/mcp` requires `Authorization: Bearer <token>`. |
-| `MCP_PUBLIC_URL` | no | Base URL printed in the upload command returned by `begin_asset_upload`, e.g. `http://10.99.178.97:8080` (default: the path only). |
+| `MCP_PUBLIC_URL` | no | Fallback base URL for the upload command when the server cannot tell from the request (stdio only), e.g. `http://10.99.178.97:8080`. Over HTTP the URL mirrors the address the MCP call came in on (honours `X-Forwarded-Proto`/`X-Forwarded-Host`). |
 | `MCP_MAX_UPLOAD_MB` | no | Maximum size of one asset upload in MB. Defaults to `256`. |
 | `MCP_PORT` | no | Defaults to `8080`. |
 | `SYNC_CHECK_INTERVAL_SECONDS` | no | Defaults to `60`. |
